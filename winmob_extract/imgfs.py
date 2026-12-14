@@ -27,27 +27,28 @@ MAGIC_FILE    = 0xFFFFF6FE
 MAGIC_NAME    = 0xFFFFFEFB
 MAGIC_SECTION = 0xFFFFF6FD
 MAGIC_MODULE_SECTION = 0xFFFFFEFD
+MAGIC_PACKAGE_MODULE_SECTION = 0xFFFFFCFD
 
 
 def _is_section(magic):
-    return magic in (MAGIC_SECTION, MAGIC_MODULE_SECTION)
+    return magic in (MAGIC_SECTION, MAGIC_MODULE_SECTION, MAGIC_PACKAGE_MODULE_SECTION)
 
 
 # ── FTL (Flash Translation Layer) ───────────────────────────────────────────
 
+FTL_GEOMETRIES = ((0x10000, 15), (0x40000, 63))
+
+
 def build_ftl_mapping(data, imgfs_base):
-    """Build logical-sector -> physical-page mapping from NAND erase-block
-    mapping tables.
+    for erase_sz, dpb in FTL_GEOMETRIES:
+        base_sector, mapping = _build_ftl_mapping(data, imgfs_base, erase_sz, dpb)
+        if mapping:
+            return base_sector, mapping
+    return None, {}
 
-    Each 64 KB erase block has 15 data pages (4 KB) + 1 mapping page.
-    The mapping page contains 15 x 8-byte entries:
-        uint32 logical_sector | uint32 flags
 
-    Returns (base_sector, mapping_dict) or (None, {}).
-    """
-    erase_sz = 0x10000    # 64 KB
+def _build_ftl_mapping(data, imgfs_base, erase_sz, dpb):
     page_sz  = 0x1000     # 4 KB
-    dpb      = 15         # data pages per block
 
     imgfs_size = len(data) - imgfs_base
     num_blocks = imgfs_size // erase_sz
@@ -279,6 +280,9 @@ def extract_imgfs(data, output_dir, machine, attr_log=None, fs_mode='raw',
     for off in range(imgfs_base, len(data) - 8, bytesperblk):
         if u32(data, off) == IMGFS_DIR_MAGIC:
             dir_blocks.append(off)
+    if base_sector is not None:
+        page_sector = {page: sector for sector, page in mapping.items()}
+        dir_blocks.sort(key=lambda off: page_sector.get((off - imgfs_base) // 0x1000, 1 << 40))
 
     print(f"  {len(dir_blocks)} directory blocks")
 
