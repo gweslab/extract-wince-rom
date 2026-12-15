@@ -29,6 +29,12 @@ MAGIC_SECTION = 0xFFFFF6FD
 MAGIC_MODULE_SECTION = 0xFFFFFEFD
 MAGIC_PACKAGE_MODULE_SECTION = 0xFFFFFCFD
 
+IMGFS_CODECS = {
+    b'XPH\x00': ('xpress_huffman', 'XPRESS Huffman'),
+    b'XPR\x00': ('xpress', 'XPRESS LZ77'),
+    b'LZX\x00': ('lzx', 'LZX'),
+}
+
 
 def _is_section(magic):
     return magic in (MAGIC_SECTION, MAGIC_MODULE_SECTION, MAGIC_PACKAGE_MODULE_SECTION)
@@ -180,7 +186,7 @@ def _ftl_read(data, translate, logical_addr, size):
     return bytes(result)
 
 
-def _read_index_data(data, translate, indexptr, indexsize, expected, huffman=False):
+def _read_index_data(data, translate, indexptr, indexsize, expected, codec='xpress'):
     """Read and decompress data via an index block."""
     if indexptr == 0 or indexsize == 0:
         return None
@@ -210,7 +216,7 @@ def _read_index_data(data, translate, indexptr, indexsize, expected, huffman=Fal
         if comp_sz == full_sz:
             result.extend(chunk)
         else:
-            dec = try_decompress(chunk, full_sz, huffman=huffman)
+            dec = try_decompress(chunk, full_sz, codec=codec)
             if dec is None:
                 return None
             result.extend(dec)
@@ -262,10 +268,10 @@ def extract_imgfs(data, output_dir, machine, attr_log=None, fs_mode='raw',
     bytesperblk = u32(data, imgfs_base + 0x24)
     ents_per_blk = (bytesperblk - 8) // direntsize
 
-    huffman = bytes(data[imgfs_base + 0x2C:imgfs_base + 0x30]) == b'XPH\x00'
+    codec, codec_name = IMGFS_CODECS.get(bytes(data[imgfs_base + 0x2C:imgfs_base + 0x30]),
+                                         ('xpress', 'XPRESS LZ77'))
 
-    print(f"  IMGFS at 0x{imgfs_base:08X} (block={bytesperblk}, "
-          f"{'XPRESS Huffman' if huffman else 'XPRESS LZ77'})")
+    print(f"  IMGFS at 0x{imgfs_base:08X} (block={bytesperblk}, {codec_name})")
 
     base_sector, mapping = build_ftl_mapping(data, imgfs_base)
     if base_sector is not None:
@@ -319,6 +325,25 @@ def extract_imgfs(data, output_dir, machine, attr_log=None, fs_mode='raw',
     def _valid_name(n):
         return n and len(n) <= 260 and all(32 <= ord(c) < 127 for c in n)
 
+    def _emit_file(raw, name, fdata, file_size):
+        if not skip_fs:
+            path = os.path.join(win_dir, safe_filename(name))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'wb') as f:
+                f.write(fdata)
+        attrs = u32(raw, 0x1c)
+        ft = struct.unpack_from('<Q', raw, 0x20)[0]
+        if attr_log is not None:
+            attr_log['\\Windows\\' + name] = (attrs, ft)
+        if rom_meta is not None:
+            rom_meta['files'].append({
+                'name':            name,
+                'real_size':       file_size,
+                'attributes':      f'0x{attrs:08X}',
+                'filetime_lo':     f'0x{ft & 0xFFFFFFFF:08X}',
+                'filetime_hi':     f'0x{(ft >> 32) & 0xFFFFFFFF:08X}',
+            })
+
     i = 0
     while i < len(all_entries):
         eo, raw, magic = all_entries[i]
@@ -333,32 +358,11 @@ def extract_imgfs(data, output_dir, machine, attr_log=None, fs_mode='raw',
             if not _valid_name(name):
                 name = f"unnamed_{eo - imgfs_base:06X}.dat"
 
-            fdata = _read_index_data(data, translate, indexptr, indexsize, file_size, huffman)
-            if fdata:
-                if not skip_fs:
-                    path = os.path.join(win_dir, safe_filename(name))
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with open(path, 'wb') as f:
-                        f.write(fdata)
+            fdata = b'' if file_size == 0 else _read_index_data(data, translate, indexptr, indexsize, file_size,
+                                                                codec)
+            if fdata is not None:
+                _emit_file(raw, name, fdata, file_size)
                 files_ok += 1
-                if attr_log is not None:
-                    attrs = u32(raw, 0x1c)
-                    ft = struct.unpack_from('<Q', raw, 0x20)[0]
-                    attr_log['\\Windows\\' + name] = (attrs, ft)
-                if rom_meta is not None:
-                    attrs = u32(raw, 0x1c)
-                    ft = struct.unpack_from('<Q', raw, 0x20)[0]
-                    # IMGFS files have no TOCentry: no load_va, no
-                    # module-level compressed/compressed_size (per-page
-                    # compression is handled by the IMGFS index walk in
-                    # _read_index_data and not surfaced here).
-                    rom_meta['files'].append({
-                        'name':            name,
-                        'real_size':       file_size,
-                        'attributes':      f'0x{attrs:08X}',
-                        'filetime_lo':     f'0x{ft & 0xFFFFFFFF:08X}',
-                        'filetime_hi':     f'0x{(ft >> 32) & 0xFFFFFFFF:08X}',
-                    })
             else:
                 files_fail += 1
             i += 1
@@ -374,10 +378,11 @@ def extract_imgfs(data, output_dir, machine, attr_log=None, fs_mode='raw',
                 name = f"unnamed_{eo - imgfs_base:06X}.dll"
 
             # Read module header (e32rom + o32_rom)
-            header = _read_index_data(data, translate, indexptr, indexsize, file_size, huffman)
+            header = _read_index_data(data, translate, indexptr, indexsize, file_size, codec)
 
             # Walk adjacent SECTION entries (skip NAME entries)
             sec_data = {}
+            section_entries = 0
             j = i + 1
             while j < len(all_entries):
                 _, sraw, smag = all_entries[j]
@@ -386,16 +391,23 @@ def extract_imgfs(data, output_dir, machine, attr_log=None, fs_mode='raw',
                     continue
                 if not _is_section(smag):
                     break
+                section_entries += 1
                 sni   = sraw[0x0C:0x0C + 12]
                 ssz   = u32(sraw, 0x18)
                 siptr = u32(sraw, 0x1C)
                 sisz  = u32(sraw, 0x20)
 
                 sname = _resolve_name(data, translate, sni, name_map)
-                sd = _read_index_data(data, translate, siptr, sisz, ssz, huffman)
+                sd = _read_index_data(data, translate, siptr, sisz, ssz, codec)
                 if sd:
                     sec_data[sname] = sd
                 j += 1
+
+            if section_entries == 0 and (header is not None or file_size == 0):
+                _emit_file(raw, name, header or b'', file_size)
+                files_ok += 1
+                i = j
+                continue
 
             wrote = False
             has_shared_rva = False

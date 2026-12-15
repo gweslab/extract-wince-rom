@@ -16,9 +16,11 @@ delegated to the `wince_decompr` submodule; the LZ77 implementation below
 is only used for IMGFS XPRESS.
 """
 
+import io
 import struct
 
 from wince_decompr.wincedecompr import CEDecompressROM as _lzx_decompress_rom
+from wince_decompr.wincedecompr import LZXDecoder as _LZXDecoder
 
 
 def _lz77_core(src, out_size, nibble_sharing):
@@ -337,14 +339,35 @@ def xpress_huffman_decompress(src, out_size):
     return bytes(out[:out_size])
 
 
-def try_decompress(chunk, full_size, huffman=False):
-    """Try IMGFS decompression; return decompressed data or None."""
+IMGFS_LZX_HEADER_BYTES = 8
+IMGFS_LZX_WINDOW_BITS = 16
+
+
+def imgfs_lzx_decompress(chunk, full_size):
+    if len(chunk) < IMGFS_LZX_HEADER_BYTES:
+        return None
+    stream_bytes, output_bytes = struct.unpack_from('<II', chunk, 0)
+    if stream_bytes + IMGFS_LZX_HEADER_BYTES != len(chunk) or output_bytes != full_size:
+        return None
+    out = io.BytesIO()
+    try:
+        status = _LZXDecoder(IMGFS_LZX_WINDOW_BITS).decompress(
+            io.BytesIO(bytes(chunk[IMGFS_LZX_HEADER_BYTES:])), stream_bytes, out, full_size)
+    except Exception:
+        return None
+    result = out.getvalue()
+    return result if status == 0 and len(result) == full_size else None
+
+
+def try_decompress(chunk, full_size, codec='xpress'):
     if len(chunk) == full_size:
         return chunk  # stored uncompressed
     if len(chunk) == 0:
         return None
-    if huffman:
+    if codec == 'xpress_huffman':
         return xpress_huffman_decompress(chunk, full_size)
+    if codec == 'lzx':
+        return imgfs_lzx_decompress(chunk, full_size)
     result = xpress_decompress(chunk, full_size)
     if len(result) == full_size:
         return result
